@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 
 
 from flask import Flask, jsonify
+from werkzeug.serving import make_server
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -45,5 +46,3 @@ REPOS_DIR = RUNTIME / "repos"
 VENVS_DIR = RUNTIME / "venvs"
 REPOS_DIR.mkdir(parents=True, exist_ok=True)
 VENVS_DIR.mkdir(parents=True, exist_ok=True)
-
-# Each bot uses its own token and its own private Flask port, if it starts Flask.
