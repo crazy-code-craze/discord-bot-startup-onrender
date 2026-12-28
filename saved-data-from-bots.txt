@@ -1,1 +1,8 @@
+copper:
+gold:
+diamond:
+ruby:
 
+number of timeouts:
+time on Discord:
+messages sent:
