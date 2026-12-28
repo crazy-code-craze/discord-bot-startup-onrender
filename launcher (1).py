@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+"""Run four Discord bots and automatically restart each one when its GitHub repo changes."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import venv
+from pathlib import Path
+from typing import Any
+
+from flask import Flask, jsonify
+
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s %(levelname)s [BOT-HUB] %(message)s",
+)
+log = logging.getLogger("bot-hub")
+
+# The repositories are checked every 60 seconds by default.
+POLL_SECONDS = max(15, int(os.getenv("BOT_POLL_SECONDS", "60")))
+HEARTBEAT_SECONDS = 5
+RESTART_DELAY_SECONDS = 10
+SHUTDOWN_GRACE_SECONDS = 12
+PUBLIC_PORT = int(os.getenv("PORT", "10000"))
+RUNTIME = Path(os.getenv("BOT_RUNTIME_DIR", "/tmp/discord-bot-hub"))
+REPOS_DIR = RUNTIME / "repos"
+VENVS_DIR = RUNTIME / "venvs"
+REPOS_DIR.mkdir(parents=True, exist_ok=True)
+VENVS_DIR.mkdir(parents=True, exist_ok=True)
+
+# Each bot uses its own token and its own private Flask port, if it starts Flask.
+BOTS = [
+    {
+        "key": "ultra_reward",
+        "name": "Ultra Reward",
+        "repo": "https://github.com/crazy-code-craze/Ultra-Reward.git",
+        "branch": "main",
+        "token_env": "ultra-rewards",
+        "entry_env": "ULTRA_REWARD_ENTRYPOINT",
+        "port": "18101",
+    },
+    {
+        "key": "server_police",
+        "name": "Server-Police",
+        "repo": "https://github.com/crazy-code-craze/server-police.git",
+        "branch": "main",
+        "token_env": "server-police",
+        "entry_env": "SERVER_POLICE_ENTRYPOINT",
+        "port": "18102",
+    },
+    {
+        "key": "server_infinity",
+        "name": "Server-Infinity",
+        "repo": "https://github.com/crazy-code-craze/Server-infinity.git",
+        "branch": "main",
+        "token_env": "server-infinity",
+        "entry_env": "SERVER_INFINITY_ENTRYPOINT",
+        "port": "18103",
+    },
+    {
+        "key": "logger",
+        "name": "Logger",
+        "repo": "https://github.com/crazy-code-craze/logger.git",
+        "branch": "main",
+        "token_env": "logger",
+        "entry_env": "LOGGER_ENTRYPOINT",
+        "port": "18104",
+    },
+]
+
+app = Flask("discord-bot-hub")
+supervisor: "Supervisor | None" = None
+
+
+@app.get("/")
+@app.get("/health")
+def health() -> Any:
+    return jsonify({"service": "Discord Bot Hub", "status": "online", "bots": supervisor.statuses() if supervisor else {}})
+
+
+def run_health_server() -> None:
+    # Only the hub listens on Render's public PORT.
+    app.run(host="0.0.0.0", port=PUBLIC_PORT, debug=False, use_reloader=False, threaded=True)
+
+
+def run_git(repo_dir: Path, *args: str, timeout: int = 90) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(repo_dir), *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+class Supervisor:
+    def __init__(self) -> None:
+        self.stop_event = threading.Event()
+        self.states: dict[str, dict[str, Any]] = {
+            bot["key"]: {
+                "sha": None,
+                "process": None,
+                "status": "checking_repository",
+                "error": None,
+                "retry_at": 0.0,
+            }
+            for bot in BOTS
+        }
+
+    def statuses(self) -> dict[str, dict[str, Any]]:
+        result = {}
+        for bot in BOTS:
+            state = self.states[bot["key"]]
+            process = state["process"]
+            result[bot["key"]] = {
+                "name": bot["name"],
+                "status": state["status"],
+                "commit": (state["sha"] or "")[:12] or None,
+                "pid": process.pid if process and process.poll() is None else None,
+                "error": state["error"],
+            }
+        return result
+
+    def stop_bot(self, bot: dict[str, str]) -> None:
+        state = self.states[bot["key"]]
+        process = state["process"]
+        if process is None:
+            return
+        if process.poll() is None:
+            log.info("Stopping %s (PID %s)", bot["name"], process.pid)
+            process.terminate()
+            try:
+                process.wait(timeout=SHUTDOWN_GRACE_SECONDS)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+        state["process"] = None
+
+    def update_checkout(self, bot: dict[str, str]) -> None:
+        key = bot["key"]
+        state = self.states[key]
+        repo_dir = REPOS_DIR / key
+
+        if not (repo_dir / ".git").exists():
+            repo_dir.mkdir(parents=True, exist_ok=True)
+            init = subprocess.run(["git", "init", str(repo_dir)], capture_output=True, text=True, timeout=30)
+            if init.returncode != 0:
+                raise RuntimeError(init.stderr[-2000:])
+            remote = run_git(repo_dir, "remote", "add", "origin", bot["repo"])
+            if remote.returncode != 0:
+                raise RuntimeError(remote.stderr[-2000:])
+
+        # ls-remote detects pushes without cloning the repositories into the launcher repo.
+        check = subprocess.run(
+            ["git", "ls-remote", "--heads", bot["repo"], f"refs/heads/{bot['branch']}"],
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+        if check.returncode != 0:
+            raise RuntimeError((check.stderr or check.stdout)[-2000:])
+
+        fields = check.stdout.strip().split()
+        if not fields:
+            if state["sha"] is None:
+                state["status"] = "waiting_for_first_commit"
+                state["error"] = None
+            return  # Empty repo: keep monitoring until its first push.
+
+        remote_sha = fields[0]
+        if remote_sha == state["sha"]:
+            return
+
+        log.info("New commit for %s: %s", bot["name"], remote_sha[:12])
+        self.stop_bot(bot)
+
+        fetch = run_git(repo_dir, "fetch", "--depth=1", "origin", bot["branch"], timeout=180)
+        if fetch.returncode != 0:
+            raise RuntimeError((fetch.stderr or fetch.stdout)[-3000:])
+
+        reset = run_git(repo_dir, "reset", "--hard", remote_sha)
+        if reset.returncode != 0:
+            raise RuntimeError((reset.stderr or reset.stdout)[-3000:])
+        run_git(repo_dir, "clean", "-fdx")
+
+        state["sha"] = remote_sha
+        state["status"] = "code_updated"
+        state["error"] = None
+        state["retry_at"] = 0.0
+
+    def find_entrypoint(self, bot: dict[str, str]) -> Path | None:
+        repo_dir = REPOS_DIR / bot["key"]
+        override = os.getenv(bot["entry_env"], "").strip()
+        if override:
+            candidate = (repo_dir / override).resolve()
+            if not candidate.is_relative_to(repo_dir.resolve()):
+                raise ValueError(f"{bot['entry_env']} must point inside the repository")
+            if not candidate.is_file() or candidate.suffix.lower() != ".py":
+                raise FileNotFoundError(f"Python entrypoint not found: {override}")
+            return candidate
+
+        ignored = {".git", ".venv", "venv", "__pycache__", "tests", "test"}
+        matches: list[Path] = []
+        for path in sorted(repo_dir.rglob("*.py")):
+            if any(part.lower() in ignored for part in path.relative_to(repo_dir).parts):
+                continue
+            try:
+                source = path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            has_discord_import = re.search(r"(?m)^\s*(?:import\s+discord\b|from\s+discord\b)", source)
+            has_run_call = re.search(r"\b(?:bot|client)\.run\s*\(", source)
+            if has_discord_import and has_run_call:
+                matches.append(path)
+
+        for preferred in ("main.py", "bot.py", "server-infinity.py"):
+            for path in matches:
+                if path.name.lower() == preferred:
+                    return path
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            paths = ", ".join(str(p.relative_to(repo_dir)) for p in matches)
+            raise RuntimeError(f"Multiple bot entrypoints found ({paths}); set {bot['entry_env']}.")
+        return None
+
+    def python_for_bot(self, bot: dict[str, str]) -> Path:
+        repo_dir = REPOS_DIR / bot["key"]
+        env_dir = VENVS_DIR / bot["key"]
+        python = env_dir / "bin" / "python"
+        requirements = repo_dir / "requirements.txt"
+        requirement_text = requirements.read_text(encoding="utf-8") if requirements.is_file() else ""
+        fingerprint = hashlib.sha256(("discord.py\nFlask\n" + requirement_text).encode()).hexdigest()
+        marker = env_dir / ".requirements-sha256"
+
+        if not python.is_file() or not marker.is_file() or marker.read_text().strip() != fingerprint:
+            log.info("Installing Python environment for %s", bot["name"])
+            if env_dir.exists():
+                shutil.rmtree(env_dir)
+            venv.EnvBuilder(with_pip=True, clear=True).create(env_dir)
+            commands = [[str(python), "-m", "pip", "install", "--disable-pip-version-check", "discord.py", "Flask"]]
+            if requirements.is_file() and requirement_text.strip():
+                commands.append([str(python), "-m", "pip", "install", "--disable-pip-version-check", "-r", str(requirements)])
+            for command in commands:
+                result = subprocess.run(command, capture_output=True, text=True, timeout=900)
+                if result.returncode != 0:
+                    raise RuntimeError((result.stderr or result.stdout)[-4000:])
+            marker.write_text(fingerprint, encoding="utf-8")
+        return python
+
+    def start_bot_if_ready(self, bot: dict[str, str]) -> None:
+        state = self.states[bot["key"]]
+        now = time.monotonic()
+        if state["process"] is not None or now < state["retry_at"] or state["sha"] is None:
+            return
+
+        token = os.getenv(bot["token_env"], "").strip()
+        if not token:
+            state["status"] = "waiting_for_token"
+            state["error"] = f"Set the Render secret {bot['token_env']}"
+            state["retry_at"] = now + 30
+            return
+
+        try:
+            entrypoint = self.find_entrypoint(bot)
+            if entrypoint is None:
+                state["status"] = "waiting_for_bot_file"
+                state["error"] = "No Python file with discord import and bot.run()/client.run() found yet"
+                state["retry_at"] = now + 30
+                return
+
+            python = self.python_for_bot(bot)
+            child_env = os.environ.copy()
+            for other_bot in BOTS:
+                child_env.pop(other_bot["token_env"], None)
+            child_env["DISCORD_TOKEN"] = token
+            child_env["PORT"] = bot["port"]  # private Flask port for this bot only
+            child_env["PYTHONUNBUFFERED"] = "1"
+            child_env["BOT_NAME"] = bot["name"]
+
+            process = subprocess.Popen(
+                [str(python), str(entrypoint)],
+                cwd=str(REPOS_DIR / bot["key"]),
+                env=child_env,
+                stdin=subprocess.DEVNULL,
+            )
+            state["process"] = process
+            state["status"] = "running"
+            state["error"] = None
+            state["retry_at"] = 0.0
+            log.info("Started %s (PID %s)", bot["name"], process.pid)
+        except Exception as exc:
+            state["status"] = "startup_error"
+            state["error"] = str(exc)[-3000:]
+            state["retry_at"] = now + 30
+            log.exception("Could not start %s", bot["name"])
+
+    def run(self) -> None:
+        next_repo_check = 0.0
+        try:
+            while not self.stop_event.is_set():
+                now = time.monotonic()
+                if now >= next_repo_check:
+                    for bot in BOTS:
+                        try:
+                            self.update_checkout(bot)
+                        except Exception as exc:
+                            state = self.states[bot["key"]]
+                            state["error"] = str(exc)[-3000:]
+                            if state["process"] is None:
+                                state["status"] = "repository_error"
+                            log.exception("Repository check failed for %s", bot["name"])
+                    next_repo_check = now + POLL_SECONDS
+
+                for bot in BOTS:
+                    state = self.states[bot["key"]]
+                    process = state["process"]
+                    if process is not None and process.poll() is not None:
+                        exit_code = process.returncode
+                        state["process"] = None
+                        state["status"] = "restarting"
+                        state["error"] = f"Process exited with code {exit_code}"
+                        state["retry_at"] = time.monotonic() + RESTART_DELAY_SECONDS
+                        log.error("%s exited with code %s", bot["name"], exit_code)
+                    self.start_bot_if_ready(bot)
+
+                self.stop_event.wait(HEARTBEAT_SECONDS)
+        finally:
+            for bot in BOTS:
+                self.stop_bot(bot)
+
+    def request_shutdown(self, signum: int, frame: Any) -> None:
+        log.info("Received shutdown signal %s", signum)
+        self.stop_event.set()
+
+
+def main() -> None:
+    global supervisor
+    supervisor = Supervisor()
+    signal.signal(signal.SIGTERM, supervisor.request_shutdown)
+    signal.signal(signal.SIGINT, supervisor.request_shutdown)
+
+    threading.Thread(target=run_health_server, name="health-server", daemon=True).start()
+    log.info("Bot hub running; checking GitHub repositories every %s seconds", POLL_SECONDS)
+    supervisor.run()
+
+
+if __name__ == "__main__":
+    main()
