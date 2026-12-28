@@ -36,6 +36,9 @@ POLL_SECONDS = max(15, int(os.getenv("BOT_POLL_SECONDS", "60")))
 HEARTBEAT_SECONDS = 5
 RESTART_DELAY_SECONDS = 10
 SHUTDOWN_GRACE_SECONDS = 12
+# Avoid flooding Discord when a bot is stuck in a crash/restart loop.
+CRASH_ALERT_COOLDOWN_SECONDS = max(60, int(os.getenv("CRASH_ALERT_COOLDOWN_SECONDS", "900")))
+RECOVERY_RESET_SECONDS = max(60, int(os.getenv("RECOVERY_RESET_SECONDS", "300")))
 PUBLIC_PORT = int(os.getenv("PORT", "10000"))
 RUNTIME = Path(os.getenv("BOT_RUNTIME_DIR", "/tmp/discord-bot-hub"))
 REPOS_DIR = RUNTIME / "repos"
@@ -112,8 +115,8 @@ def run_git(repo_dir: Path, *args: str, timeout: int = 90) -> subprocess.Complet
     )
 
 
-def send_crash_alert(bot: dict[str, str], error: str) -> None:
-    """Send an unexpected bot-exit alert to that bot's own Discord webhook."""
+def send_crash_alert(bot: dict[str, str], error: str) -> tuple[bool, float]:
+    """Send one crash alert to this bot's webhook; return (sent, retry_delay)."""
     webhook_env = bot.get("crash_webhook_env", "")
     webhook_url = os.getenv(webhook_env, "").strip() if webhook_env else ""
 
@@ -123,9 +126,8 @@ def send_crash_alert(bot: dict[str, str], error: str) -> None:
             bot["name"],
             webhook_env or "<not configured>",
         )
-        return
+        return False, float(CRASH_ALERT_COOLDOWN_SECONDS)
 
-    # Keep the message within Discord embed field limits and prevent accidental pings.
     details = (error or "No exit details were captured.").strip()
     if len(details) > 1000:
         details = details[:997] + "..."
@@ -168,16 +170,27 @@ def send_crash_alert(bot: dict[str, str], error: str) -> None:
                 bot["name"],
                 response.status,
             )
+            return True, 0.0
     except urllib.error.HTTPError as exc:
         response_text = exc.read(500).decode("utf-8", errors="replace")
+        retry_header = exc.headers.get("Retry-After") or exc.headers.get("X-RateLimit-Reset-After")
+        retry_delay = float(CRASH_ALERT_COOLDOWN_SECONDS)
+        if retry_header:
+            try:
+                retry_delay = max(retry_delay, float(retry_header) + 5.0)
+            except (TypeError, ValueError):
+                pass
         log.error(
-            "Discord rejected crash alert for %s (HTTP %s): %s",
+            "Discord rejected crash alert for %s (HTTP %s; retry in at least %.0f seconds): %s",
             bot["name"],
             exc.code,
+            retry_delay,
             response_text,
         )
+        return False, retry_delay
     except Exception as exc:
         log.error("Could not send crash alert for %s: %s", bot["name"], exc)
+        return False, float(CRASH_ALERT_COOLDOWN_SECONDS)
 
 
 class Supervisor:
@@ -190,6 +203,9 @@ class Supervisor:
                 "status": "checking_repository",
                 "error": None,
                 "retry_at": 0.0,
+                "process_started_at": 0.0,
+                "crash_alert_sent": False,
+                "crash_alert_next_attempt": 0.0,
             }
             for bot in BOTS
         }
@@ -372,6 +388,7 @@ class Supervisor:
                 stdin=subprocess.DEVNULL,
             )
             state["process"] = process
+            state["process_started_at"] = time.monotonic()
             state["status"] = "running"
             state["error"] = None
             state["retry_at"] = 0.0
@@ -409,7 +426,27 @@ class Supervisor:
                         state["error"] = f"Process exited with code {exit_code}"
                         state["retry_at"] = time.monotonic() + RESTART_DELAY_SECONDS
                         log.error("%s exited with code %s", bot["name"], exit_code)
-                        send_crash_alert(bot, state["error"])
+
+                        # Consider the incident recovered only after a sustained
+                        # run. This prevents repeated alerts during a crash loop.
+                        crashed_at = time.monotonic()
+                        uptime = crashed_at - state.get("process_started_at", crashed_at)
+                        state["process_started_at"] = 0.0
+                        if uptime >= RECOVERY_RESET_SECONDS:
+                            state["crash_alert_sent"] = False
+                            state["crash_alert_next_attempt"] = 0.0
+
+                        if state["crash_alert_sent"]:
+                            log.info("Crash alert already sent for this %s incident; suppressing duplicate", bot["name"])
+                        elif crashed_at < state["crash_alert_next_attempt"]:
+                            remaining = state["crash_alert_next_attempt"] - crashed_at
+                            log.info("Crash alert for %s is rate-limited; next attempt in %.0f seconds", bot["name"], remaining)
+                        else:
+                            sent, retry_delay = send_crash_alert(bot, state["error"])
+                            if sent:
+                                state["crash_alert_sent"] = True
+                            else:
+                                state["crash_alert_next_attempt"] = crashed_at + retry_delay
                     self.start_bot_if_ready(bot)
 
                 self.stop_event.wait(HEARTBEAT_SECONDS)
