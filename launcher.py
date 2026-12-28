@@ -53,6 +53,7 @@ BOTS = [
         "token_env": "ultra-rewards",
         "entry_env": "ULTRA_REWARD_ENTRYPOINT",
         "port": "18101",
+        "crash_webhook_env": "ULTRA_REWARD_CRASH_WEBHOOK",
     },
     {
         "key": "server_police",
@@ -62,6 +63,7 @@ BOTS = [
         "token_env": "server-police",
         "entry_env": "SERVER_POLICE_ENTRYPOINT",
         "port": "18102",
+        "crash_webhook_env": "SERVER_POLICE_CRASH_WEBHOOK",
     },
     {
         "key": "server_infinity",
@@ -71,6 +73,7 @@ BOTS = [
         "token_env": "server-infinity",
         "entry_env": "SERVER_INFINITY_ENTRYPOINT",
         "port": "18103",
+        "crash_webhook_env": "SERVER_INFINITY_CRASH_WEBHOOK",
     },
     {
         "key": "logger",
@@ -80,6 +83,7 @@ BOTS = [
         "token_env": "logger",
         "entry_env": "LOGGER_ENTRYPOINT",
         "port": "18104",
+        "crash_webhook_env": "LOGGER_CRASH_WEBHOOK",
     },
 ]
 
@@ -106,6 +110,74 @@ def run_git(repo_dir: Path, *args: str, timeout: int = 90) -> subprocess.Complet
         timeout=timeout,
         check=False,
     )
+
+
+def send_crash_alert(bot: dict[str, str], error: str) -> None:
+    """Send an unexpected bot-exit alert to that bot's own Discord webhook."""
+    webhook_env = bot.get("crash_webhook_env", "")
+    webhook_url = os.getenv(webhook_env, "").strip() if webhook_env else ""
+
+    if not webhook_url:
+        log.warning(
+            "Crash alert not sent for %s: set Render environment variable %s",
+            bot["name"],
+            webhook_env or "<not configured>",
+        )
+        return
+
+    # Keep the message within Discord embed field limits and prevent accidental pings.
+    details = (error or "No exit details were captured.").strip()
+    if len(details) > 1000:
+        details = details[:997] + "..."
+
+    payload = {
+        "username": "Bot Crash Monitor",
+        "allowed_mentions": {"parse": []},
+        "embeds": [
+            {
+                "title": f"🚨 {bot['name']} exited unexpectedly",
+                "description": (
+                    "The launcher detected that this bot process stopped. "
+                    "It will attempt to restart the bot automatically."
+                ),
+                "color": 15158332,
+                "fields": [
+                    {"name": "Exit details", "value": details, "inline": False},
+                    {
+                        "name": "Next step",
+                        "value": f"Automatic restart is scheduled after {RESTART_DELAY_SECONDS} seconds.",
+                        "inline": False,
+                    },
+                ],
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+        ],
+    }
+
+    request = urllib.request.Request(
+        webhook_url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            log.info(
+                "Crash alert sent for %s (HTTP %s)",
+                bot["name"],
+                response.status,
+            )
+    except urllib.error.HTTPError as exc:
+        response_text = exc.read(500).decode("utf-8", errors="replace")
+        log.error(
+            "Discord rejected crash alert for %s (HTTP %s): %s",
+            bot["name"],
+            exc.code,
+            response_text,
+        )
+    except Exception as exc:
+        log.error("Could not send crash alert for %s: %s", bot["name"], exc)
 
 
 class Supervisor:
@@ -337,6 +409,7 @@ class Supervisor:
                         state["error"] = f"Process exited with code {exit_code}"
                         state["retry_at"] = time.monotonic() + RESTART_DELAY_SECONDS
                         log.error("%s exited with code %s", bot["name"], exit_code)
+                        send_crash_alert(bot, state["error"])
                     self.start_bot_if_ready(bot)
 
                 self.stop_event.wait(HEARTBEAT_SECONDS)
