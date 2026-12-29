@@ -35,7 +35,7 @@ log = logging.getLogger("bot-hub")
 # The repositories are checked every 60 seconds by default.
 POLL_SECONDS = max(15, int(os.getenv("BOT_POLL_SECONDS", "60")))
 HEARTBEAT_SECONDS = 5
-RESTART_DELAY_SECONDS = max(3, int(os.getenv("BOT_RESTART_DELAY_SECONDS", "5")))
+RESTART_DELAY_SECONDS = max(3, int(os.getenv("BOT_RESTART_DELAY_SECONDS", "50")))
 SHUTDOWN_GRACE_SECONDS = 12
 # Avoid flooding Discord when a bot is stuck in a crash/restart loop.
 CRASH_ALERT_COOLDOWN_SECONDS = max(60, int(os.getenv("CRASH_ALERT_COOLDOWN_SECONDS", "900")))
