@@ -56,25 +56,25 @@ BOTS = [
         "name": "Ultra Reward",
         "repo": "https://github.com/crazy-code-craze/Ultra-Reward.git",
         "folder": "ultra-rewards",
-        "token": "ULTRA_REWARD_TOKEN",
+        "token": "ultra-rewards",
     },
     {
         "name": "Server-Police",
         "repo": "https://github.com/crazy-code-craze/server-police.git",
         "folder": "server-police",
-        "token": "SERVER_POLICE_TOKEN",
+        "token": "server-police",
     },
     {
         "name": "Server-Infinity",
         "repo": "https://github.com/crazy-code-craze/Server-infinity.git",
         "folder": "server-infinity",
-        "token": "SERVER_INFINITY_TOKEN",
+        "token": "server-infinity",
     },
     {
         "name": "Logger",
         "repo": "https://github.com/crazy-code-craze/logger.git",
         "folder": "logger",
-        "token": "LOGGER_TOKEN",
+        "token": "logger",
     },
 ]
 
