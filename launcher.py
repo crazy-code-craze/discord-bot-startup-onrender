@@ -19,12 +19,9 @@ from aiohttp import web
 # SETTINGS
 # --------------------------------------------------
 
-# Render's public port is used only by this launcher health server.
 PUBLIC_PORT = int(os.getenv("PORT", "10000"))
 BASE_DIR = Path(os.getenv("BOT_BASE_DIR", "/opt/render/project/src/bots"))
 
-# Start bot logins five minutes apart. After a Discord 429, pause all logins
-# for at least 30 minutes. These can be overridden in Render if needed.
 STARTUP_DELAY_SECONDS = max(
     120, int(os.getenv("BOT_STARTUP_DELAY_SECONDS", "300"))
 )
@@ -82,7 +79,7 @@ BOTS = [
     },
 ]
 
-# Runtime state is initialized in main() after the event loop starts.
+# Runtime state is initialized in main().
 stop_event: asyncio.Event
 login_lock: asyncio.Lock
 process_stop_locks: dict[str, asyncio.Lock]
@@ -105,7 +102,10 @@ def bot_folder(bot: dict) -> Path:
 async def sleep_or_stop(seconds: float) -> bool:
     """Sleep unless shutdown is requested. Return True when stopping."""
     try:
-        await asyncio.wait_for(stop_event.wait(), timeout=max(0.0, seconds))
+        await asyncio.wait_for(
+            stop_event.wait(),
+            timeout=max(0.0, seconds),
+        )
         return True
     except asyncio.TimeoutError:
         return stop_event.is_set()
@@ -118,10 +118,14 @@ async def run_command(*args: str, cwd: Path | None = None) -> str:
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
+
     stdout, stderr = await proc.communicate()
 
     if proc.returncode != 0:
-        message = stderr.decode(errors="replace") or stdout.decode(errors="replace")
+        message = (
+            stderr.decode(errors="replace")
+            or stdout.decode(errors="replace")
+        )
         raise RuntimeError(message[-3000:])
 
     return stdout.decode(errors="replace").strip()
@@ -142,6 +146,7 @@ async def prepare_repository(bot: dict) -> str:
             shutil.rmtree(folder)
 
         log.info("Cloning %s from GitHub...", bot["name"])
+
         await run_command(
             "git",
             "clone",
@@ -151,29 +156,75 @@ async def prepare_repository(bot: dict) -> str:
             bot["repo"],
             str(folder),
         )
+
     else:
         await run_command(
-            "git", "remote", "set-url", "origin", bot["repo"], cwd=folder
+            "git",
+            "remote",
+            "set-url",
+            "origin",
+            bot["repo"],
+            cwd=folder,
         )
-        await run_command("git", "fetch", "origin", "main", cwd=folder)
+
         await run_command(
-            "git", "reset", "--hard", "origin/main", cwd=folder
+            "git",
+            "fetch",
+            "origin",
+            "main",
+            cwd=folder,
+        )
+
+        await run_command(
+            "git",
+            "reset",
+            "--hard",
+            "origin/main",
+            cwd=folder,
         )
 
     if not (folder / "main.py").is_file():
-        raise FileNotFoundError(f"{bot['name']} repository does not contain main.py")
+        raise FileNotFoundError(
+            f"{bot['name']} repository does not contain main.py"
+        )
 
-    commit = await run_command("git", "rev-parse", "HEAD", cwd=folder)
+    commit = await run_command(
+        "git",
+        "rev-parse",
+        "HEAD",
+        cwd=folder,
+    )
+
     states[bot["name"]]["commit"] = commit
-    log.info("%s repository ready at %s", bot["name"], commit[:12])
+
+    log.info(
+        "%s repository ready at %s",
+        bot["name"],
+        commit[:12],
+    )
+
     return commit
 
 
 async def check_for_update(bot: dict) -> bool:
     """Fetch GitHub metadata and report whether main has a newer commit."""
     folder = bot_folder(bot)
-    await run_command("git", "fetch", "origin", "main", cwd=folder)
-    remote_sha = await run_command("git", "rev-parse", "origin/main", cwd=folder)
+
+    await run_command(
+        "git",
+        "fetch",
+        "origin",
+        "main",
+        cwd=folder,
+    )
+
+    remote_sha = await run_command(
+        "git",
+        "rev-parse",
+        "origin/main",
+        cwd=folder,
+    )
+
     current_sha = states[bot["name"]].get("commit")
 
     if remote_sha == current_sha:
@@ -185,20 +236,41 @@ async def check_for_update(bot: dict) -> bool:
         remote_sha[:12],
         (current_sha or "unknown")[:12],
     )
+
     return True
 
 
 async def apply_github_update(bot: dict) -> None:
     """Replace the checkout only after its running bot process has stopped."""
     folder = bot_folder(bot)
-    await run_command("git", "reset", "--hard", "origin/main", cwd=folder)
+
+    await run_command(
+        "git",
+        "reset",
+        "--hard",
+        "origin/main",
+        cwd=folder,
+    )
 
     if not (folder / "main.py").is_file():
-        raise FileNotFoundError(f"Updated {bot['name']} repository has no main.py")
+        raise FileNotFoundError(
+            f"Updated {bot['name']} repository has no main.py"
+        )
 
-    commit = await run_command("git", "rev-parse", "HEAD", cwd=folder)
+    commit = await run_command(
+        "git",
+        "rev-parse",
+        "HEAD",
+        cwd=folder,
+    )
+
     states[bot["name"]]["commit"] = commit
-    log.info("Updated %s to GitHub commit %s", bot["name"], commit[:12])
+
+    log.info(
+        "Updated %s to GitHub commit %s",
+        bot["name"],
+        commit[:12],
+    )
 
 
 # --------------------------------------------------
@@ -213,6 +285,7 @@ async def wait_for_login_slot(bot_name: str) -> bool:
     while not stop_event.is_set():
         async with login_lock:
             now = time.monotonic()
+
             wait_seconds = max(
                 0.0,
                 next_login_at - now,
@@ -221,7 +294,12 @@ async def wait_for_login_slot(bot_name: str) -> bool:
 
             if wait_seconds <= 0:
                 next_login_at = now + STARTUP_DELAY_SECONDS
-                log.info("Login slot granted to %s", bot_name)
+
+                log.info(
+                    "Login slot granted to %s",
+                    bot_name,
+                )
+
                 return True
 
         log.warning(
@@ -229,6 +307,7 @@ async def wait_for_login_slot(bot_name: str) -> bool:
             bot_name,
             wait_seconds,
         )
+
         if await sleep_or_stop(min(wait_seconds, 30)):
             return False
 
@@ -249,10 +328,12 @@ async def read_bot_output(bot: dict, proc, state: dict) -> None:
 
     async for raw_line in proc.stdout:
         line = raw_line.decode(errors="replace").rstrip()
+
         if not line:
             continue
 
         log.info("[%s] %s", bot["name"], line)
+
         lower = line.lower()
 
         is_global_429 = (
@@ -260,16 +341,19 @@ async def read_bot_output(bot: dict, proc, state: dict) -> None:
             or "exceeding global rate limits" in lower
             or "global rate limit" in lower
         )
+
         if is_global_429:
             state["rate_limited"] = True
             state["status"] = "discord_rate_limited"
+
             global_rate_limit_until = max(
                 global_rate_limit_until,
                 time.monotonic() + RATE_LIMIT_COOLDOWN_SECONDS,
             )
+
             log.error(
-                "Discord rate limit detected for %s. All new bot logins are paused "
-                "for at least %s seconds.",
+                "Discord rate limit detected for %s. "
+                "All new bot logins are paused for at least %s seconds.",
                 bot["name"],
                 RATE_LIMIT_COOLDOWN_SECONDS,
             )
@@ -280,7 +364,11 @@ async def read_bot_output(bot: dict, proc, state: dict) -> None:
             or "has connected to the gateway" in lower
         ):
             state["status"] = "online"
-            log.info("%s reported that it is connected to Discord", bot["name"])
+
+            log.info(
+                "%s reported that it is connected to Discord",
+                bot["name"],
+            )
 
 
 # --------------------------------------------------
@@ -294,18 +382,26 @@ async def start_bot(bot: dict):
     folder = bot_folder(bot)
 
     token = os.getenv(bot["token_env"], "").strip()
+
     if not token:
         state["status"] = "missing_token"
+
         log.error(
             "%s is missing Render environment variable %s",
             name,
             bot["token_env"],
         )
+
         return None, None
 
     if not (folder / "main.py").is_file():
         state["status"] = "missing_main_py"
-        log.error("%s is missing main.py", name)
+
+        log.error(
+            "%s is missing main.py",
+            name,
+        )
+
         return None, None
 
     child_env = os.environ.copy()
@@ -322,6 +418,7 @@ async def start_bot(bot: dict):
     state["rate_limited"] = False
 
     log.info("Starting %s...", name)
+
     proc = await asyncio.create_subprocess_exec(
         sys.executable,
         "-u",
@@ -334,9 +431,17 @@ async def start_bot(bot: dict):
 
     processes[name] = proc
     state["pid"] = proc.pid
-    log.info("%s process started with PID %s", name, proc.pid)
 
-    output_task = asyncio.create_task(read_bot_output(bot, proc, state))
+    log.info(
+        "%s process started with PID %s",
+        name,
+        proc.pid,
+    )
+
+    output_task = asyncio.create_task(
+        read_bot_output(bot, proc, state)
+    )
+
     return proc, output_task
 
 
@@ -346,19 +451,30 @@ async def stop_bot(bot_name: str, proc) -> None:
         return
 
     lock = process_stop_locks[bot_name]
+
     async with lock:
         if proc.returncode is not None:
             return
 
-        log.info("Stopping %s (PID %s)...", bot_name, proc.pid)
+        log.info(
+            "Stopping %s (PID %s)...",
+            bot_name,
+            proc.pid,
+        )
+
         with suppress(ProcessLookupError):
             proc.terminate()
 
         try:
-            await asyncio.wait_for(proc.wait(), timeout=SHUTDOWN_GRACE_SECONDS)
+            await asyncio.wait_for(
+                proc.wait(),
+                timeout=SHUTDOWN_GRACE_SECONDS,
+            )
+
         except asyncio.TimeoutError:
             with suppress(ProcessLookupError):
                 proc.kill()
+
             await proc.wait()
 
 
@@ -381,16 +497,20 @@ async def supervise_bot(bot: dict, index: int) -> None:
         output_task = None
 
         try:
-            if not (bot_folder(bot) / ".git").is_dir():
-                await prepare_repository(bot)
+            # IMPORTANT FIX:
+            # Fetch the latest GitHub code before EVERY startup/restart.
+            # This prevents a failed bot from repeatedly running old code.
+            await prepare_repository(bot)
 
             if not await wait_for_login_slot(name):
                 break
 
             proc, output_task = await start_bot(bot)
+
             if proc is None:
                 if await sleep_or_stop(RESTART_DELAY_SECONDS):
                     break
+
                 continue
 
             started_at = time.monotonic()
@@ -400,7 +520,11 @@ async def supervise_bot(bot: dict, index: int) -> None:
             # Monitor the process without creating overlapping proc.wait() tasks.
             while not stop_event.is_set() and proc.returncode is None:
                 now = time.monotonic()
-                wait_for = min(10.0, max(0.1, next_update_check - now))
+
+                wait_for = min(
+                    10.0,
+                    max(0.1, next_update_check - now),
+                )
 
                 if await sleep_or_stop(wait_for):
                     break
@@ -410,10 +534,16 @@ async def supervise_bot(bot: dict, index: int) -> None:
 
                 if time.monotonic() >= next_update_check:
                     next_update_check = time.monotonic() + POLL_SECONDS
+
                     try:
                         update_found = await check_for_update(bot)
+
                     except Exception as exc:
-                        log.error("GitHub update check failed for %s: %s", name, exc)
+                        log.error(
+                            "GitHub update check failed for %s: %s",
+                            name,
+                            exc,
+                        )
 
                     if update_found:
                         await stop_bot(name, proc)
@@ -422,8 +552,10 @@ async def supervise_bot(bot: dict, index: int) -> None:
 
             if stop_event.is_set():
                 await stop_bot(name, proc)
+
                 if output_task is not None:
                     await output_task
+
                 break
 
             if output_task is not None:
@@ -431,6 +563,7 @@ async def supervise_bot(bot: dict, index: int) -> None:
 
             if processes.get(name) is proc:
                 processes.pop(name, None)
+
             state["pid"] = None
 
             if update_found:
@@ -445,18 +578,24 @@ async def supervise_bot(bot: dict, index: int) -> None:
                 failures = 0
 
             failures = min(failures + 1, 8)
+
             base_delay = (
-                RATE_LIMIT_COOLDOWN_SECONDS if was_rate_limited
+                RATE_LIMIT_COOLDOWN_SECONDS
+                if was_rate_limited
                 else RESTART_DELAY_SECONDS
             )
+
             delay = min(
                 base_delay * (2 ** (failures - 1)),
                 MAX_RESTART_DELAY_SECONDS,
             )
 
             state["status"] = (
-                "discord_rate_limited" if was_rate_limited else "offline"
+                "discord_rate_limited"
+                if was_rate_limited
+                else "offline"
             )
+
             log.error(
                 "%s exited with code %s; next retry in %s seconds",
                 name,
@@ -468,24 +607,32 @@ async def supervise_bot(bot: dict, index: int) -> None:
                 break
 
         except Exception as exc:
-            log.exception("Supervisor error for %s: %s", name, exc)
+            log.exception(
+                "Supervisor error for %s: %s",
+                name,
+                exc,
+            )
 
             if proc is not None:
                 await stop_bot(name, proc)
+
                 if output_task is not None:
                     with suppress(Exception):
                         await output_task
 
             if processes.get(name) is proc:
                 processes.pop(name, None)
+
             state["pid"] = None
             state["status"] = "supervisor_error"
 
             failures = min(failures + 1, 8)
+
             delay = min(
                 RESTART_DELAY_SECONDS * (2 ** (failures - 1)),
                 MAX_RESTART_DELAY_SECONDS,
             )
+
             if await sleep_or_stop(delay):
                 break
 
@@ -504,7 +651,10 @@ async def health(_request):
         name = bot["name"]
         state = states.get(name, {})
         proc = processes.get(name)
-        running = bool(proc and proc.returncode is None)
+
+        running = bool(
+            proc and proc.returncode is None
+        )
 
         bot_status[name] = {
             "status": state.get("status", "starting"),
@@ -531,7 +681,12 @@ async def main() -> None:
 
     stop_event = asyncio.Event()
     login_lock = asyncio.Lock()
-    process_stop_locks = {bot["name"]: asyncio.Lock() for bot in BOTS}
+
+    process_stop_locks = {
+        bot["name"]: asyncio.Lock()
+        for bot in BOTS
+    }
+
     next_login_at = 0.0
     global_rate_limit_until = 0.0
 
@@ -546,30 +701,53 @@ async def main() -> None:
         }
 
     loop = asyncio.get_running_loop()
+
     for sig in (signal.SIGTERM, signal.SIGINT):
         with suppress(NotImplementedError, RuntimeError):
-            loop.add_signal_handler(sig, stop_event.set)
+            loop.add_signal_handler(
+                sig,
+                stop_event.set,
+            )
 
     app = web.Application()
     app.router.add_get("/", health)
     app.router.add_get("/health", health)
+
     runner = web.AppRunner(app)
     await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", PUBLIC_PORT)
+
+    site = web.TCPSite(
+        runner,
+        "0.0.0.0",
+        PUBLIC_PORT,
+    )
+
     await site.start()
 
-    log.info("Health server listening on port %s", PUBLIC_PORT)
+    log.info(
+        "Health server listening on port %s",
+        PUBLIC_PORT,
+    )
 
     # Prepare repositories before bot login attempts begin.
     for bot in BOTS:
         try:
             await prepare_repository(bot)
+
         except Exception as exc:
             states[bot["name"]]["status"] = "repository_error"
-            log.exception("Could not prepare %s: %s", bot["name"], exc)
+
+            log.exception(
+                "Could not prepare %s: %s",
+                bot["name"],
+                exc,
+            )
 
     tasks = [
-        asyncio.create_task(supervise_bot(bot, index), name=f"supervisor-{bot['name']}")
+        asyncio.create_task(
+            supervise_bot(bot, index),
+            name=f"supervisor-{bot['name']}",
+        )
         for index, bot in enumerate(BOTS)
     ]
 
@@ -577,25 +755,38 @@ async def main() -> None:
 
     try:
         await stop_event.wait()
+
     finally:
         stop_event.set()
-        log.info("Shutdown requested; stopping bot processes...")
+
+        log.info(
+            "Shutdown requested; stopping bot processes..."
+        )
 
         await asyncio.gather(
             *(
-                stop_bot(bot["name"], processes.get(bot["name"]))
+                stop_bot(
+                    bot["name"],
+                    processes.get(bot["name"]),
+                )
                 for bot in BOTS
             ),
             return_exceptions=True,
         )
 
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(
+            *tasks,
+            return_exceptions=True,
+        )
+
         await runner.cleanup()
+
         log.info("Launcher shut down cleanly.")
 
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
+
     except KeyboardInterrupt:
         pass
