@@ -48,14 +48,8 @@ logging.basicConfig(
 log = logging.getLogger("BOT-HUB")
 
 # The token entries must exactly match the Render environment-variable names.
+
 BOTS = [
-    {
-        "name": "Ultra Reward",
-        "repo": "https://github.com/crazy-code-craze/Ultra-Reward.git",
-        "folder": "ultra-rewards",
-        "token_env": "ultra-rewards",
-        "port": "18101",
-    },
     {
         "name": "Server-Police",
         "repo": "https://github.com/crazy-code-craze/server-police.git",
@@ -76,6 +70,13 @@ BOTS = [
         "folder": "logger",
         "token_env": "logger",
         "port": "18104",
+    },
+    {
+        "name": "Ultra Reward",
+        "repo": "https://github.com/crazy-code-craze/Ultra-Reward.git",
+        "folder": "ultra-rewards",
+        "token_env": "ultra-rewards",
+        "port": "18101",
     },
 ]
 
