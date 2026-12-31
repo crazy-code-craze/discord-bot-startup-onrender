@@ -23,7 +23,7 @@ PUBLIC_PORT = int(os.getenv("PORT", "10000"))
 BASE_DIR = Path(os.getenv("BOT_BASE_DIR", "/opt/render/project/src/bots"))
 
 STARTUP_DELAY_SECONDS = max(
-    120, int(os.getenv("BOT_STARTUP_DELAY_SECONDS", "300"))
+    60, int(os.getenv("BOT_STARTUP_DELAY_SECONDS", "60"))
 )
 RATE_LIMIT_COOLDOWN_SECONDS = max(
     900, int(os.getenv("DISCORD_RATE_LIMIT_COOLDOWN_SECONDS", "1800"))
