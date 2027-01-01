@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 """Run and supervise four Discord bots from GitHub on one Render service."""
 
@@ -11,9 +12,10 @@ import signal
 import sys
 import time
 from contextlib import suppress
+from datetime import datetime, timezone
 from pathlib import Path
 
-from aiohttp import web
+from aiohttp import ClientSession, ClientTimeout, web
 
 # --------------------------------------------------
 # SETTINGS
@@ -47,7 +49,9 @@ logging.basicConfig(
 )
 log = logging.getLogger("BOT-HUB")
 
-# The token entries must exactly match the Render environment-variable names.
+# --------------------------------------------------
+# BOT CONFIGURATION
+# --------------------------------------------------
 
 BOTS = [
     {
@@ -55,6 +59,7 @@ BOTS = [
         "repo": "https://github.com/crazy-code-craze/server-police.git",
         "folder": "server-police",
         "token_env": "server-police",
+        "webhook_env": "SERVER_POLICE_CRASH_WEBHOOK",
         "port": "18102",
     },
     {
@@ -62,6 +67,7 @@ BOTS = [
         "repo": "https://github.com/crazy-code-craze/Server-infinity.git",
         "folder": "server-infinity",
         "token_env": "server-infinity",
+        "webhook_env": "SERVER_INFINITY_CRASH_WEBHOOK",
         "port": "18103",
     },
     {
@@ -69,6 +75,7 @@ BOTS = [
         "repo": "https://github.com/crazy-code-craze/logger.git",
         "folder": "logger",
         "token_env": "logger",
+        "webhook_env": "LOGGER_CRASH_WEBHOOK",
         "port": "18104",
     },
     {
@@ -76,17 +83,19 @@ BOTS = [
         "repo": "https://github.com/crazy-code-craze/Ultra-Reward.git",
         "folder": "ultra-rewards",
         "token_env": "ultra-rewards",
+        "webhook_env": "ULTRA_REWARD_CRASH_WEBHOOK",
         "port": "18101",
     },
 ]
 
-# Runtime state is initialized in main().
+# Runtime state
 stop_event: asyncio.Event
 login_lock: asyncio.Lock
 process_stop_locks: dict[str, asyncio.Lock]
 
 processes: dict[str, asyncio.subprocess.Process] = {}
 states: dict[str, dict] = {}
+
 next_login_at = 0.0
 global_rate_limit_until = 0.0
 
@@ -95,13 +104,11 @@ global_rate_limit_until = 0.0
 # SMALL HELPERS
 # --------------------------------------------------
 
-
 def bot_folder(bot: dict) -> Path:
     return BASE_DIR / bot["folder"]
 
 
 async def sleep_or_stop(seconds: float) -> bool:
-    """Sleep unless shutdown is requested. Return True when stopping."""
     try:
         await asyncio.wait_for(
             stop_event.wait(),
@@ -133,12 +140,113 @@ async def run_command(*args: str, cwd: Path | None = None) -> str:
 
 
 # --------------------------------------------------
+# CRASH ALERTS
+# --------------------------------------------------
+
+async def send_crash_alert(
+    bot: dict,
+    exit_code: int | None,
+    output_lines: list[str],
+    restart_delay: int,
+) -> None:
+    """Send an unexpected process-exit alert to that bot's webhook."""
+
+    webhook_env = bot["webhook_env"]
+    webhook_url = os.getenv(webhook_env, "").strip()
+
+    if not webhook_url:
+        log.error(
+            "CRASH ALERT NOT SENT for %s: Render variable %s is missing.",
+            bot["name"],
+            webhook_env,
+        )
+        return
+
+    details = "\n".join(output_lines[-12:]).strip()
+
+    if not details:
+        details = "No recent output was captured."
+
+    if len(details) > 1000:
+        details = details[-997:] + "..."
+
+    payload = {
+        "username": "Bot Crash Monitor",
+        "allowed_mentions": {"parse": []},
+        "embeds": [
+            {
+                "title": f"🚨 {bot['name']} crashed or exited unexpectedly",
+                "description": (
+                    "The launcher detected that this bot process stopped. "
+                    "Automatic recovery is scheduled."
+                ),
+                "color": 15158332,
+                "fields": [
+                    {
+                        "name": "Exit code",
+                        "value": str(exit_code),
+                        "inline": True,
+                    },
+                    {
+                        "name": "Bot",
+                        "value": bot["name"],
+                        "inline": True,
+                    },
+                    {
+                        "name": "Recent bot output",
+                        "value": f"```text\n{details}\n```",
+                        "inline": False,
+                    },
+                    {
+                        "name": "Automatic restart",
+                        "value": f"Retry scheduled in {restart_delay} seconds.",
+                        "inline": False,
+                    },
+                ],
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+        ],
+    }
+
+    try:
+        timeout = ClientTimeout(total=10)
+
+        async with ClientSession(timeout=timeout) as session:
+            async with session.post(
+                webhook_url,
+                json=payload,
+            ) as response:
+
+                if response.status >= 400:
+                    response_text = (await response.text())[:500]
+
+                    log.error(
+                        "Discord rejected crash alert for %s: HTTP %s: %s",
+                        bot["name"],
+                        response.status,
+                        response_text,
+                    )
+                    return
+
+                log.info(
+                    "CRASH ALERT SENT for %s (HTTP %s)",
+                    bot["name"],
+                    response.status,
+                )
+
+    except Exception as exc:
+        log.exception(
+            "Could not send crash alert for %s: %s",
+            bot["name"],
+            exc,
+        )
+
+
+# --------------------------------------------------
 # GITHUB UPDATE CHECKS
 # --------------------------------------------------
 
-
 async def prepare_repository(bot: dict) -> str:
-    """Clone the bot's main branch or update the existing checkout."""
     folder = bot_folder(bot)
     folder.parent.mkdir(parents=True, exist_ok=True)
 
@@ -208,7 +316,6 @@ async def prepare_repository(bot: dict) -> str:
 
 
 async def check_for_update(bot: dict) -> bool:
-    """Fetch GitHub metadata and report whether main has a newer commit."""
     folder = bot_folder(bot)
 
     await run_command(
@@ -242,7 +349,6 @@ async def check_for_update(bot: dict) -> bool:
 
 
 async def apply_github_update(bot: dict) -> None:
-    """Replace the checkout only after its running bot process has stopped."""
     folder = bot_folder(bot)
 
     await run_command(
@@ -278,9 +384,7 @@ async def apply_github_update(bot: dict) -> None:
 # SHARED DISCORD LOGIN THROTTLE
 # --------------------------------------------------
 
-
 async def wait_for_login_slot(bot_name: str) -> bool:
-    """Allow only one bot login at a time, with a delay between attempts."""
     global next_login_at
 
     while not stop_event.is_set():
@@ -296,11 +400,7 @@ async def wait_for_login_slot(bot_name: str) -> bool:
             if wait_seconds <= 0:
                 next_login_at = now + STARTUP_DELAY_SECONDS
 
-                log.info(
-                    "Login slot granted to %s",
-                    bot_name,
-                )
-
+                log.info("Login slot granted to %s", bot_name)
                 return True
 
         log.warning(
@@ -319,9 +419,7 @@ async def wait_for_login_slot(bot_name: str) -> bool:
 # BOT PROCESS OUTPUT
 # --------------------------------------------------
 
-
 async def read_bot_output(bot: dict, proc, state: dict) -> None:
-    """Forward bot output to Render logs and detect Discord rate limits."""
     global global_rate_limit_until
 
     if proc.stdout is None:
@@ -334,6 +432,10 @@ async def read_bot_output(bot: dict, proc, state: dict) -> None:
             continue
 
         log.info("[%s] %s", bot["name"], line)
+
+        # Keep the most recent 20 lines for crash reports.
+        state["recent_output"].append(line)
+        state["recent_output"] = state["recent_output"][-20:]
 
         lower = line.lower()
 
@@ -354,7 +456,7 @@ async def read_bot_output(bot: dict, proc, state: dict) -> None:
 
             log.error(
                 "Discord rate limit detected for %s. "
-                "All new bot logins are paused for at least %s seconds.",
+                "New bot logins paused for at least %s seconds.",
                 bot["name"],
                 RATE_LIMIT_COOLDOWN_SECONDS,
             )
@@ -376,7 +478,6 @@ async def read_bot_output(bot: dict, proc, state: dict) -> None:
 # START / STOP BOT PROCESSES
 # --------------------------------------------------
 
-
 async def start_bot(bot: dict):
     name = bot["name"]
     state = states[name]
@@ -397,17 +498,11 @@ async def start_bot(bot: dict):
 
     if not (folder / "main.py").is_file():
         state["status"] = "missing_main_py"
-
-        log.error(
-            "%s is missing main.py",
-            name,
-        )
-
+        log.error("%s is missing main.py", name)
         return None, None
 
     child_env = os.environ.copy()
 
-    # Do not pass the other bots' token variables into this child process.
     for other_bot in BOTS:
         child_env.pop(other_bot["token_env"], None)
 
@@ -417,6 +512,7 @@ async def start_bot(bot: dict):
 
     state["status"] = "starting"
     state["rate_limited"] = False
+    state["recent_output"] = []
 
     log.info("Starting %s...", name)
 
@@ -447,7 +543,6 @@ async def start_bot(bot: dict):
 
 
 async def stop_bot(bot_name: str, proc) -> None:
-    """Stop a child process safely, even if shutdown paths overlap."""
     if proc is None:
         return
 
@@ -483,13 +578,12 @@ async def stop_bot(bot_name: str, proc) -> None:
 # ONE SUPERVISOR PER BOT
 # --------------------------------------------------
 
-
 async def supervise_bot(bot: dict, index: int) -> None:
     name = bot["name"]
     state = states[name]
     failures = 0
 
-    # Stagger the first launch of each bot.
+    # Stagger the initial launches.
     if await sleep_or_stop(index * STARTUP_DELAY_SECONDS):
         return
 
@@ -498,9 +592,6 @@ async def supervise_bot(bot: dict, index: int) -> None:
         output_task = None
 
         try:
-            # IMPORTANT FIX:
-            # Fetch the latest GitHub code before EVERY startup/restart.
-            # This prevents a failed bot from repeatedly running old code.
             await prepare_repository(bot)
 
             if not await wait_for_login_slot(name):
@@ -511,19 +602,18 @@ async def supervise_bot(bot: dict, index: int) -> None:
             if proc is None:
                 if await sleep_or_stop(RESTART_DELAY_SECONDS):
                     break
-
                 continue
 
             started_at = time.monotonic()
             next_update_check = started_at + POLL_SECONDS
             update_found = False
 
-            # Monitor the process without creating overlapping proc.wait() tasks.
+            # Monitor the child process and check for GitHub updates.
             while not stop_event.is_set() and proc.returncode is None:
                 now = time.monotonic()
 
                 wait_for = min(
-                    10.0,
+                    5.0,
                     max(0.1, next_update_check - now),
                 )
 
@@ -567,13 +657,16 @@ async def supervise_bot(bot: dict, index: int) -> None:
 
             state["pid"] = None
 
+            # A planned stop for a GitHub update is not a crash.
             if update_found:
                 state["status"] = "restarting_for_update"
                 failures = 0
                 continue
 
+            # An exit without a requested stop is unexpected.
             uptime = time.monotonic() - started_at
             was_rate_limited = bool(state.get("rate_limited"))
+            exit_code = proc.returncode
 
             if uptime >= RECOVERY_RESET_SECONDS and not was_rate_limited:
                 failures = 0
@@ -591,16 +684,36 @@ async def supervise_bot(bot: dict, index: int) -> None:
                 MAX_RESTART_DELAY_SECONDS,
             )
 
+            now_utc = datetime.now(timezone.utc).isoformat()
+
+            state["crash_count"] += 1
+            state["last_exit_code"] = exit_code
+            state["last_exit_at"] = now_utc
+            state["last_crash_output"] = list(state["recent_output"])
             state["status"] = (
                 "discord_rate_limited"
                 if was_rate_limited
-                else "offline"
+                else "crashed"
             )
 
             log.error(
-                "%s exited with code %s; next retry in %s seconds",
+                "CRASH DETECTED: %s exited with code %s after %.1f seconds.",
                 name,
-                proc.returncode,
+                exit_code,
+                uptime,
+            )
+
+            log.error(
+                "%s crash count is now %s. Next retry in %s seconds.",
+                name,
+                state["crash_count"],
+                delay,
+            )
+
+            await send_crash_alert(
+                bot,
+                exit_code,
+                state["recent_output"],
                 delay,
             )
 
@@ -644,7 +757,6 @@ async def supervise_bot(bot: dict, index: int) -> None:
 # RENDER HEALTH ENDPOINT
 # --------------------------------------------------
 
-
 async def health(_request):
     bot_status = {}
 
@@ -662,6 +774,10 @@ async def health(_request):
             "process_running": running,
             "pid": proc.pid if running else None,
             "commit": (state.get("commit") or "")[:12] or None,
+            "crash_count": state.get("crash_count", 0),
+            "last_exit_code": state.get("last_exit_code"),
+            "last_exit_at": state.get("last_exit_at"),
+            "last_crash_output": state.get("last_crash_output", []),
         }
 
     return web.json_response({
@@ -674,7 +790,6 @@ async def health(_request):
 # --------------------------------------------------
 # MAIN
 # --------------------------------------------------
-
 
 async def main() -> None:
     global stop_event, login_lock, process_stop_locks
@@ -699,16 +814,18 @@ async def main() -> None:
             "pid": None,
             "commit": None,
             "rate_limited": False,
+            "recent_output": [],
+            "crash_count": 0,
+            "last_exit_code": None,
+            "last_exit_at": None,
+            "last_crash_output": [],
         }
 
     loop = asyncio.get_running_loop()
 
     for sig in (signal.SIGTERM, signal.SIGINT):
         with suppress(NotImplementedError, RuntimeError):
-            loop.add_signal_handler(
-                sig,
-                stop_event.set,
-            )
+            loop.add_signal_handler(sig, stop_event.set)
 
     app = web.Application()
     app.router.add_get("/", health)
@@ -730,7 +847,11 @@ async def main() -> None:
         PUBLIC_PORT,
     )
 
-    # Prepare repositories before bot login attempts begin.
+    log.info(
+        "Crash alerts configured for all four bots using their Render webhook variables."
+    )
+
+    # Prepare repositories before bot logins.
     for bot in BOTS:
         try:
             await prepare_repository(bot)
@@ -760,9 +881,7 @@ async def main() -> None:
     finally:
         stop_event.set()
 
-        log.info(
-            "Shutdown requested; stopping bot processes..."
-        )
+        log.info("Shutdown requested; stopping bot processes...")
 
         await asyncio.gather(
             *(
